@@ -4,7 +4,8 @@ fileversion: 3
 robots:
   cf231:
     enabled: true
-    uri: radio://0/80/2M/E7E7E7E7E7
+    # uri: radio://0/56/2M/E7E7E7E7E7
+    uri: usb://0
     initial_position: [0.0, 0.0, 0.0]
     type: cf21  # see robot_types
     # firmware_params:
@@ -45,18 +46,18 @@ robot_types:
     battery:
       voltage_warning: 3.8  # V
       voltage_critical: 3.7 # V
-    # firmware_params:
-    #   kalman:
-    #     pNAcc_xy: 1.0 # default 0.5
-    #firmware_logging:
-    #   enabled: true
-    #   default_topics:
-    #   pose:
-    #     frequency: 1 # Hz
-    #   custom_topics:
-    #    topic_name3: 
-    #      frequency: 1
-    #      vars: ["acc.x", "acc.y", "acc.z"]
+    firmware_params:
+      kalman:
+        pNAcc_xy: 1.0 # default 0.5
+    firmware_logging:
+      enabled: true
+      default_topics:
+        imu:
+          frequency: 100 # Hz
+    # custom_topics:
+    #  accgyro: 
+    #    frequency: 100
+    #    vars: ["acc.x", "acc.y", "acc.z", "gyro.x", "gyro.y", "gyro.z"]
     # reference_frame: "odom" 
 
   cf21_mocap_deck:
@@ -87,14 +88,14 @@ robot_types:
 all:
   # firmware logging for all drones (use robot_types/type_name to set per type, or
   # robots/drone_name to set per drone)
-  firmware_logging:
-    enabled: true
-    default_topics:
-     # remove to disable default topic
-      pose:
-        frequency: 10 # Hz
-      status:
-        frequency: 1 # Hz
+  # firmware_logging:
+  #   enabled: true
+  #   default_topics:
+  #    # remove to disable default topic
+  #     pose:
+  #       frequency: 10 # Hz
+  #     status:
+  #       frequency: 1 # Hz
     #custom_topics:
     #  topic_name1:
     #    frequency: 10 # Hz
@@ -105,11 +106,13 @@ all:
   # firmware parameters for all drones (use robot_types/type_name to set per type, or
   # robots/drone_name to set per drone)
   firmware_params:
-    commander:
-      enHighLevel: 1
-    stabilizer:
-      estimator: 2 # 1: complementary, 2: kalman
-      controller: 2 # 1: PID, 2: mellinger
+    sensorfusion6:
+      gc: 1
+    # commander:
+    #   enHighLevel: 1
+    # stabilizer:
+    #   estimator: 2 # 1: complementary, 2: kalman
+    #   controller: 2 # 1: PID, 2: mellinger
     # ring:
     #   effect: 16 # 6: double spinner, 7: solid color, 16: packetRate
     #   solidBlue: 255 # if set to solid color

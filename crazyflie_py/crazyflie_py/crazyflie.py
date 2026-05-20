@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 from collections import defaultdict
+from functools import partial
 
 # import sys
 # import rospy
@@ -14,10 +15,10 @@ from collections import defaultdict
 # from .visualizer import visNull
 
 
-from crazyflie_interfaces.msg import FullState, Position, Status, TrajectoryPolynomialPiece
+from crazyflie_interfaces.msg import FullState, Position, Status, TrajectoryPolynomialPiece, LogDataGeneric
 from crazyflie_interfaces.srv import Arm, GoTo, Land, \
     NotifySetpointsStop, StartTrajectory, Takeoff, UploadTrajectory
-from geometry_msgs.msg import Point, PoseStamped
+from geometry_msgs.msg import Point, PoseStamped, Twist
 import numpy as np
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import DescribeParameters, GetParameters, ListParameters, SetParameters
@@ -34,6 +35,24 @@ def arrayToGeometryPoint(a):
     result.y = a[1]
     result.z = a[2]
     return result
+
+
+def _legacy_cf_id_from_uri(uri):
+    """Numeric id for :attr:`CrazyflieServer.crazyfliesById` (Crazyswarm1 compatibility).
+
+    Radio URIs end with a two-digit hex byte (e.g. ``...E705`` -> ``0x05``).
+    USB URIs use ``usb://<index>`` or ``usb://<index>:...``; the index is decimal.
+    """
+    if uri.startswith('usb://'):
+        tail = uri[6:].split(':')[0]
+        try:
+            return int(tail, 10)
+        except ValueError:
+            return abs(hash(uri)) % 256
+    try:
+        return int(uri[-2:], 16)
+    except ValueError:
+        return abs(hash(uri)) % 256
 
 
 class TimeHelper:
@@ -89,6 +108,30 @@ class TimeHelper:
     def isShutdown(self):
         """Return True if the script should abort, e.g. from Ctrl-C."""
         return not rclpy.ok()
+
+
+def _logdatageneric_sample_list(msg):
+    """
+    One scalar per logged variable in TOC/yaml order.
+
+    When ``msg.kinds`` is set (Python ``crazyflie_server``), uint32/int32 samples are taken from
+    ``uint32_values`` / ``int32_values``; otherwise only ``values`` (legacy float-only).
+    """
+    if not msg.kinds or len(msg.kinds) == 0:
+        return list(msg.values)
+    n = len(msg.kinds)
+    if len(msg.values) != n or len(msg.uint32_values) != n or len(msg.int32_values) != n:
+        return list(msg.values)
+    out = []
+    for i in range(n):
+        k = msg.kinds[i]
+        if k == 1:
+            out.append(int(msg.uint32_values[i]))
+        elif k == 2:
+            out.append(int(msg.int32_values[i]))
+        else:
+            out.append(float(msg.values[i]))
+    return out
 
 
 class Crazyflie:
@@ -185,17 +228,28 @@ class Crazyflie:
 
         # self.cmdVelPublisher = rospy.Publisher(
         #   prefix + '/cmd_vel', geometry_msgs.msg.Twist, queue_size=1)
+        self.cmdVelPublisher = node.create_publisher(
+            Twist, prefix + '/cmd_vel_legacy', 1)
+        self.cmdVelMsg = Twist()
 
         self.cmdPositionPublisher = node.create_publisher(
             Position, prefix + '/cmd_position', 1)
         self.cmdPositionMsg = Position()
         self.cmdPositionMsg.header.frame_id = '/world'
 
+        self.extposePublisher = node.create_publisher(
+            PoseStamped, prefix + '/ext_pose', 10)
+        self.extposeMsg = PoseStamped()
+        self.extposeMsg.header.frame_id = '/world'
+
         # self.cmdVelocityWorldPublisher = rospy.Publisher(
         #   prefix + '/cmd_velocity_world', VelocityWorld, queue_size=1)
         # self.cmdVelocityWorldMsg = VelocityWorld()
         # self.cmdVelocityWorldMsg.header.seq = 0
         # self.cmdVelocityWorldMsg.header.frame_id = '/world'
+
+        self._custom_log_cache = {}
+        self._custom_log_subs = {}
 
     def setGroupMask(self, groupMask):
         """
@@ -670,40 +724,39 @@ class Crazyflie:
     #     """
     #     self.cmdStopPublisher.publish(std_msgs.msg.Empty())
 
-    # def cmdVel(self, roll, pitch, yawrate, thrust):
-    #     """Sends a streaming command of the 'easy mode' manual control inputs.
+    def cmdVel(self, roll, pitch, yawrate, thrust):
+        """Sends a streaming command of the 'easy mode' manual control inputs.
 
-    #     The (absolute roll & pitch, yaw rate, thrust) inputs are typically
-    #     used for manual flying by beginners or causal pilots, as opposed to the
-    #     'acrobatic mode' inputs where roll and pitch rates are controlled
-    #     instead of absolute angles. This mode limits the possible maneuvers,
-    #     e.g. it is not possible to do a flip because the controller joystick
-    #     would need to rotate 360 degrees.
+        The (absolute roll & pitch, yaw rate, thrust) inputs are typically
+        used for manual flying by beginners or causal pilots, as opposed to the
+        'acrobatic mode' inputs where roll and pitch rates are controlled
+        instead of absolute angles. This mode limits the possible maneuvers,
+        e.g. it is not possible to do a flip because the controller joystick
+        would need to rotate 360 degrees.
 
-    #     For more information on streaming setpoint commands, see the
-    #     :meth:`cmdFullState()` documentation.
+        For more information on streaming setpoint commands, see the
+        :meth:`cmdFullState()` documentation.
 
-    #     !NOTE!: The angles and angular velocities in this command are in
-    #     degrees, whereas they are in radians for cmdFullState.
+        !NOTE!: The angles and angular velocities in this command are in
+        degrees, whereas they are in radians for cmdFullState.
 
-    #     TODO: should we change the name from cmdVel to something else?
-    #     IMO (japreiss), cmdVel implies controlling linear velocity.
+        TODO: should we change the name from cmdVel to something else?
+        IMO (japreiss), cmdVel implies controlling linear velocity.
 
-    #     Args:
-    #         roll (float): Roll angle. Degrees. Positive values == roll right.
-    #         pitch (float): Pitch angle. Degrees. Positive values == pitch
-    #             forward/down.
-    #         yawrate (float): Yaw angular velocity. Degrees / second. Positive
-    #             values == turn counterclockwise.
-    #         thrust (float): Thrust magnitude. Non-meaningful units in [0, 2^16),
-    #             where the maximum value corresponds to maximum thrust.
-    #     """
-    #     msg = geometry_msgs.msg.Twist()
-    #     msg.linear.x = pitch
-    #     msg.linear.y = roll
-    #     msg.angular.z = yawrate
-    #     msg.linear.z = thrust
-    #     self.cmdVelPublisher.publish(msg)
+        Args:
+            roll (float): Roll angle. Degrees. Positive values == roll right.
+            pitch (float): Pitch angle. Degrees. Positive values == pitch
+                forward/down.
+            yawrate (float): Yaw angular velocity. Degrees / second. Positive
+                values == turn counterclockwise.
+            thrust (float): Thrust magnitude. Non-meaningful units in [0, 2^16),
+                where the maximum value corresponds to maximum thrust.
+        """
+        self.cmdVelMsg.linear.x = pitch
+        self.cmdVelMsg.linear.y = roll
+        self.cmdVelMsg.angular.z = yawrate
+        self.cmdVelMsg.linear.z = thrust
+        self.cmdVelPublisher.publish(self.cmdVelMsg)
 
     def cmdPosition(self, pos, yaw=0.):
         """
@@ -727,6 +780,40 @@ class Crazyflie:
         self.cmdPositionMsg.z = pos[2]
         self.cmdPositionMsg.yaw = yaw
         self.cmdPositionPublisher.publish(self.cmdPositionMsg)
+
+    def send_extPose(self, x, y, z, qx, qy, qz, qw, frame_id=None):
+        """
+        Publish :class:`geometry_msgs.msg.PoseStamped` on ``<prefix>/ext_pose``.
+
+        ``crazyflie_server`` publishes the same topic when default ``ext_pose`` logging is
+        enabled, so other subscribers may receive both streams. This :class:`Crazyflie`
+        also subscribes to ``<prefix>/ext_pose``, so your message updates :attr:`extpose`
+        when processed by the executor.
+
+        Args:
+            x: x position in meters.
+            y: y position in meters.
+            z: z position in meters.
+            quat: quaternion [x, y, z, w]. Default
+                identity.
+            frame_id: frame id of the pose. Default '/world'.
+        """
+        self.extposeMsg.header.stamp = self.node.get_clock().now().to_msg()
+        self.extposeMsg.header.frame_id = frame_id if frame_id is not None else '/world'
+        self.extposeMsg.pose.position.x = float(x)
+        self.extposeMsg.pose.position.y = float(y)
+        self.extposeMsg.pose.position.z = float(z)
+        if qx is None:
+            self.extposeMsg.pose.orientation.x = 0.0
+            self.extposeMsg.pose.orientation.y = 0.0
+            self.extposeMsg.pose.orientation.z = 0.0
+            self.extposeMsg.pose.orientation.w = 1.0
+        else:
+            self.extposeMsg.pose.orientation.x = float(qx)
+            self.extposeMsg.pose.orientation.y = float(qy)
+            self.extposeMsg.pose.orientation.z = float(qz)
+            self.extposeMsg.pose.orientation.w = float(qw)
+        self.extposePublisher.publish(self.extposeMsg)
 
     # def setLEDColor(self, r, g, b):
     #     """Sets the color of the LED ring deck.
@@ -807,6 +894,61 @@ class Crazyflie:
 
     def get_position(self):
         return self.position
+
+    def _custom_log_callback(self, topic_name, var_names, msg):
+        combined = _logdatageneric_sample_list(msg)
+        if var_names and len(var_names) == len(combined):
+            fields = dict(zip(var_names, combined))
+        else:
+            fields = {'values': combined}
+        self._custom_log_cache[topic_name] = {
+            'timestamp_cf_ms': int(msg.timestamp),
+            'fields': fields,
+            'msg': msg,
+        }
+
+    def subscribe_custom_log(self, topic_name, var_names=None):
+        """
+        Subscribe to a custom firmware log topic (``LogDataGeneric`` on ``/<cf>/<topic_name>``).
+
+        ``topic_name`` must match the key under ``firmware_logging.custom_topics`` in your
+        crazyflies.yaml. Pass ``var_names`` in the **same order** as ``vars:`` in that yaml
+        to get a name→value dict in :meth:`get_custom_logged_data`. If you omit ``var_names``,
+        ``fields['values']`` is still a list in yaml order; packed integers (e.g. quaternions)
+        appear as Python ``int``, not as placeholders in the float ``values`` array.
+
+        Call once per topic after creating :class:`Crazyswarm`; then use
+        :meth:`get_custom_logged_data` in your loop (with ``spin=True`` or spin the node
+        elsewhere).
+        """
+        if topic_name in self._custom_log_subs:
+            return
+        names = list(var_names) if var_names is not None else []
+        sub = self.node.create_subscription(
+            LogDataGeneric,
+            f'{self.prefix}/{topic_name}',
+            partial(self._custom_log_callback, topic_name, names),
+            10,
+        )
+        self._custom_log_subs[topic_name] = sub
+
+    def get_custom_logged_data(self, topic_name, spin=True):
+        """
+        Latest ``LogDataGeneric`` sample for ``topic_name``, or ``None`` if none yet.
+
+        Subscribe first with :meth:`subscribe_custom_log`. If ``spin`` is True, runs
+        ``rclpy.spin_once`` on the API node once before reading the cache.
+        """
+        if spin:
+            rclpy.spin_once(self.node, timeout_sec=0.0)
+        entry = self._custom_log_cache.get(topic_name)
+        if entry is None:
+            return None
+        return {
+            'timestamp_cf_ms': entry['timestamp_cf_ms'],
+            'fields': dict(entry['fields']) if isinstance(entry['fields'], dict) else entry['fields'],
+            'msg': entry['msg'],
+        }
 
 
 class CrazyflieServer(rclpy.node.Node):
@@ -909,7 +1051,7 @@ class CrazyflieServer(rclpy.node.Node):
             self.crazyflies.append(cf)
             self.crazyfliesByName[cfname] = cf
             # For legacy crazyswarm1 code, also provide crazyfliesById
-            cfid = int(cf.uri[-2:], 16)
+            cfid = _legacy_cf_id_from_uri(cf.uri)
             self.crazyfliesById[cfid] = cf
 
     def emergency(self):

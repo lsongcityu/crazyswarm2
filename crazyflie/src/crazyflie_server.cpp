@@ -990,6 +990,10 @@ private:
     msg.header.frame_id = reference_frame_;
     msg.timestamp = time_in_ms;
     msg.values = *values;
+    const size_t n = values->size();
+    msg.kinds.assign(n, 0);
+    msg.uint32_values.assign(n, 0);
+    msg.int32_values.assign(n, 0);
 
     (*pub)->publish(msg);
   }

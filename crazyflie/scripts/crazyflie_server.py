@@ -34,7 +34,7 @@ from std_srvs.srv import Empty
 from std_msgs.msg import String
 from geometry_msgs.msg import Twist
 from geometry_msgs.msg import PoseStamped, TransformStamped
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, Imu
 from nav_msgs.msg import Odometry
 
 import tf_transformations
@@ -69,6 +69,25 @@ type_cf_param_to_index = {
     'double': 0x07
 }
 
+# Must match crazyflie_interfaces/msg/LogDataGeneric.msg
+LOG_KIND_FLOAT32 = 0
+LOG_KIND_UINT32 = 1
+LOG_KIND_INT32 = 2
+
+
+def _log_fetch_as_string_to_kind(fetch_as_string):
+    """Map cflib log TOC fetch type string to LogDataGeneric kind."""
+    if not fetch_as_string:
+        return LOG_KIND_FLOAT32
+    f = fetch_as_string.strip().lower()
+    if f in ('uint8_t', 'uint16_t', 'uint32_t'):
+        return LOG_KIND_UINT32
+    if f in ('int8_t', 'int16_t', 'int32_t'):
+        return LOG_KIND_INT32
+    if f in ('float', 'fp16'):
+        return LOG_KIND_FLOAT32
+    return LOG_KIND_FLOAT32
+
 
 class CrazyflieServer(Node):
     def __init__(self):
@@ -93,7 +112,8 @@ class CrazyflieServer(Node):
         self.default_log_type = {"pose": PoseStamped,
                                  "scan": LaserScan,
                                  "odom": Odometry,
-                                 "status": Status}
+                                 "status": Status,
+                                 "imu": Imu}
         self.default_log_vars = {"pose": ['stateEstimate.x', 'stateEstimate.y', 'stateEstimate.z',
                                           'stabilizer.roll', 'stabilizer.pitch', 'stabilizer.yaw'],
                                  "scan": ['range.front', 'range.left', 'range.back', 'range.right'],
@@ -102,11 +122,14 @@ class CrazyflieServer(Node):
                                           'kalman.statePX', 'kalman.statePY', 'kalman.statePZ',
                                           'gyro.z', 'gyro.x', 'gyro.y'],
                                  "status": ['supervisor.info', 'pm.vbatMV', 'pm.state',
-                                          'radio.rssi']}
+                                          'radio.rssi'],
+                                 "imu": ['acc.x', 'acc.y', 'acc.z',
+                                         'gyro.x', 'gyro.y', 'gyro.z']}
         self.default_log_fnc = {"pose": self._log_pose_data_callback,
                                 "scan": self._log_scan_data_callback,
                                 "odom": self._log_odom_data_callback,
-                                "status": self._log_status_data_callback}
+                                "status": self._log_status_data_callback,
+                                "imu": self._log_imu_data_callback}
 
         world_tf_name = "world"
         robot_yaml_version = 0
@@ -323,6 +346,11 @@ class CrazyflieServer(Node):
             self.create_subscription(
                 Twist, name +
                 "/cmd_vel_legacy", partial(self._cmd_vel_legacy_changed,
+                                           uri=uri), 10
+            )
+            self.create_subscription(
+                PoseStamped, name +
+                "/ext_pose", partial(self._extpose_changed,
                                            uri=uri), 10
             )
             self.create_subscription(
@@ -736,6 +764,33 @@ class CrazyflieServer(Node):
             self.get_logger().info("Could not publish status message, stopping status log")
             self.swarm._cfs[uri].logging["status_log_config"].stop()
 
+    def _log_imu_data_callback(self, timestamp, data, logconf, uri):
+        """
+        Once IMU data is retrieved from the Crazyflie,
+            send out the ROS 2 topic for sensor_msgs/Imu.
+        CF firmware: acc in g, gyro in deg/s.
+        Output: acc in g (matching Livox convention for FAST-LIO), gyro in rad/s.
+        """
+        msg = Imu()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.cf_dict[uri]
+
+        msg.linear_acceleration.x = float(data.get('acc.x'))
+        msg.linear_acceleration.y = float(data.get('acc.y'))
+        msg.linear_acceleration.z = float(data.get('acc.z'))
+
+        msg.angular_velocity.x = radians(data.get('gyro.x'))
+        msg.angular_velocity.y = radians(data.get('gyro.y'))
+        msg.angular_velocity.z = radians(data.get('gyro.z'))
+
+        msg.orientation_covariance[0] = -1.0
+
+        try:
+            self.swarm._cfs[uri].logging["imu_publisher"].publish(msg)
+        except:
+            self.get_logger().info("Could not publish imu message, stopping imu log")
+            self.swarm._cfs[uri].logging["imu_log_config"].stop()
+
     def _log_custom_data_callback(self, timestamp, data, logconf, uri):
         """
         Once custom log block is retrieved from the Crazyflie,
@@ -744,8 +799,33 @@ class CrazyflieServer(Node):
         msg = LogDataGeneric()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.timestamp = timestamp
-        for log_name in data:
-            msg.values.append(data.get(log_name))
+
+        group = self.swarm._cfs[uri].logging.get("custom_log_groups", {}).get(logconf.name)
+        vars_order = group["vars"] if group else None
+        variables = list(logconf.variables)
+        if vars_order and len(vars_order) == len(variables):
+            ordered = list(zip(vars_order, variables))
+        else:
+            ordered = [(v.name, v) for v in variables]
+
+        for log_name, lv in ordered:
+            raw = data.get(log_name)
+            if raw is None:
+                raw = data.get(lv.name, 0)
+            kind = _log_fetch_as_string_to_kind(lv.fetch_as_string)
+            msg.kinds.append(kind)
+            if kind == LOG_KIND_UINT32:
+                msg.values.append(0.0)
+                msg.uint32_values.append(int(raw) & 0xFFFFFFFF)
+                msg.int32_values.append(0)
+            elif kind == LOG_KIND_INT32:
+                msg.values.append(0.0)
+                msg.uint32_values.append(0)
+                msg.int32_values.append(int(raw))
+            else:
+                msg.values.append(float(raw))
+                msg.uint32_values.append(0)
+                msg.int32_values.append(0)
 
         try:
             self.swarm._cfs[uri].logging["custom_log_publisher"][logconf.name].publish(
@@ -1144,11 +1224,28 @@ class CrazyflieServer(Node):
             self.swarm._cfs[uri].legacy_initialized = True
 
         roll = msg.linear.y
-        pitch = -msg.linear.x
+        pitch = msg.linear.x
         yawrate = msg.angular.z
         thrust = int(min(max(msg.linear.z, 0), 60000))
         self.swarm._cfs[uri].cf.commander.send_setpoint(
             roll, pitch, yawrate, thrust)
+        
+    def _extpose_changed(self, msg, uri=""):
+        """
+        Topic update callback to control the external pose command
+            of the crazyflie
+        """
+        x = msg.pose.position.x
+        y = msg.pose.position.y
+        z = msg.pose.position.z
+        quat = msg.pose.orientation
+
+        if isnan(quat.x):
+            self.swarm._cfs[uri].cf.extpos.send_extpose(
+                x, y, z)
+        else:
+            self.swarm._cfs[uri].cf.extpos.send_extpose(
+                x, y, z, quat.x, quat.y, quat.z, quat.w)
 
     def _cmd_position_changed(self, msg, uri=""):
         """
