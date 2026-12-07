@@ -76,6 +76,7 @@ class TimeHelper:
         # self.rosRate = None
         self.rateHz = None
         self.nextTime = None
+        self.lastTime = None  # when sleepForRate last returned
         # self.visualizer = visNull.VisNull()
 
     def time(self):
@@ -87,7 +88,8 @@ class TimeHelper:
         start = self.time()
         end = start + duration
         while self.time() < end:
-            rclpy.spin_once(self.node, timeout_sec=0)
+            # rclpy.spin_once(self.node, timeout_sec=0)
+            rclpy.spin_once(self.node, timeout_sec=max(0.0, end - self.time()))
 
     def sleepForRate(self, rateHz):
         """Sleep so that, if called in a loop, executes at specified rate."""
@@ -101,9 +103,17 @@ class TimeHelper:
         if self.nextTime is None or self.rateHz != rateHz:
             self.rateHz = rateHz
             self.nextTime = self.time() + 1.0 / rateHz
+        elif self.lastTime is not None and self.time() - self.lastTime >= 1.0 / rateHz:
+            # The loop's own work since the last call took a whole period or more.
+            # (Measured from lastTime, not nextTime: after a resync nextTime is the
+            # previous return time, so the step right after it would warn as well.)
+            print('warning: loop frequency lower than expected!')
         while self.time() < self.nextTime:
-            rclpy.spin_once(self.node, timeout_sec=0)
-        self.nextTime += 1.0 / rateHz
+            # rclpy.spin_once(self.node, timeout_sec=0)
+            rclpy.spin_once(self.node, timeout_sec=max(0.0, self.nextTime - self.time()))
+        # Resync if running late, so overruns do not cause an unpaced burst of iterations.
+        self.nextTime = max(self.nextTime + 1.0 / rateHz, self.time())
+        self.lastTime = self.time()
 
     def isShutdown(self):
         """Return True if the script should abort, e.g. from Ctrl-C."""
