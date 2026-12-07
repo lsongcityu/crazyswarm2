@@ -30,7 +30,7 @@ def parse_yaml(context):
     server_params = [crazyflies] + [server_yaml_content['/crazyflie_server']['ros__parameters']]
     # robot description
     urdf = os.path.join(
-        get_package_share_directory('crazyflie'),
+        get_package_share_directory('crazyflie_description'),
         'urdf',
         'crazyflie_description.urdf')
     
@@ -70,15 +70,23 @@ def parse_yaml(context):
             parameters= [motion_capture_params],
         ),
         Node(
-            package='crazyflie',
-            executable='crazyflie_server.py',
+            package='crazyflie_server_cflib',
+            executable='crazyflie_server',
             condition=LaunchConfigurationEquals('backend','cflib'),
             name='crazyflie_server',
             output='screen',
             parameters= server_params,
         ),
         Node(
-            package='crazyflie',
+            package='crazyflie_server_cflib2',
+            executable='crazyflie_server',
+            condition=LaunchConfigurationEquals('backend','cflib2'),
+            name='crazyflie_server',
+            output='screen',
+            parameters= server_params,
+        ),
+        Node(
+            package='crazyflie_server_cpp',
             executable='crazyflie_server',
             condition=LaunchConfigurationEquals('backend','cpp'),
             name='crazyflie_server',
@@ -127,7 +135,6 @@ def generate_launch_description():
         DeclareLaunchArgument('backend', default_value='cpp'),
         DeclareLaunchArgument('debug', default_value='False'),
         DeclareLaunchArgument('rviz', default_value='False'),
-        DeclareLaunchArgument('gui', default_value='True'),
         DeclareLaunchArgument('teleop', default_value='True'),
         DeclareLaunchArgument('mocap', default_value='True'),
         DeclareLaunchArgument('teleop_yaml_file', default_value=''),
@@ -142,10 +149,20 @@ def generate_launch_description():
                 ('arm', 'all/arm'),
                 ('takeoff', 'all/takeoff'),
                 ('land', 'all/land'),
-                # uncomment to manually control (and update teleop.yaml)
-                # ('cmd_vel_legacy', 'cf6/cmd_vel_legacy'),
-                # ('cmd_full_state', 'cf6/cmd_full_state'),
-                # ('notify_setpoints_stop', 'cf6/notify_setpoints_stop'),
+                # By default (mode: high_level in teleop.yaml), the joystick can only
+                # arm, take off, land, and trigger an emergency stop for all Crazyflies.
+                # For manual flight of a single Crazyflie with the joystick:
+                #   1. Uncomment the lines below that match the mode set in teleop.yaml
+                #      and replace cf231 with the name of your Crazyflie
+                #      (as in crazyflies.yaml).
+                #   2. Set mode in teleop.yaml to cmd_vel_world or cmd_rpy.
+                # Needed for mode: cmd_rpy (roll, pitch, yaw rate, thrust)
+                # ('cmd_vel_legacy', 'cf231/cmd_vel_legacy'),
+                # Needed for mode: cmd_vel_world (velocity control in world frame)
+                # ('cmd_full_state', 'cf231/cmd_full_state'),
+                # Needed for both manual modes (to switch back to high-level mode
+                # before landing)
+                # ('notify_setpoints_stop', 'cf231/notify_setpoints_stop'),
             ],
             parameters= [PythonExpression(["'" + telop_yaml_path +"' if '", LaunchConfiguration('teleop_yaml_file'), "' == '' else '", LaunchConfiguration('teleop_yaml_file'), "'"])],
         ),
@@ -162,16 +179,6 @@ def generate_launch_description():
             executable='rviz2',
             name='rviz2',
             arguments=['-d', LaunchConfiguration('rviz_config_file')],
-            parameters=[{
-                "use_sim_time": PythonExpression(["'", LaunchConfiguration('backend'), "' == 'sim'"]),
-            }]
-        ),
-        Node(
-            condition=LaunchConfigurationEquals('gui', 'True'),
-            package='crazyflie',
-            namespace='',
-            executable='gui.py',
-            name='gui',
             parameters=[{
                 "use_sim_time": PythonExpression(["'", LaunchConfiguration('backend'), "' == 'sim'"]),
             }]
